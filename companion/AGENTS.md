@@ -85,7 +85,9 @@ Keys:
 Behavior and quirks:
 
 - Hooks are merged into the configured Claude settings file.
-- Usage is fetched from the Claude OAuth usage API.
+- Usage is fetched from the Claude OAuth usage API: `api.anthropic.com/api/oauth/usage`
+  first, falling back to `claude.ai/api/oauth/usage` when that host answers with
+  a Cloudflare challenge page instead of JSON.
 - Permission prompts use Claude's `PermissionRequest` decision envelope.
 - Question forwarding uses a `PreToolUse` hook matching `AskUserQuestion`.
 

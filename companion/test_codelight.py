@@ -3584,6 +3584,96 @@ class ZaiIntegrationTests(unittest.TestCase):
                     zai_agent.api_key(os.path.join(tmp, "gone")), "")
 
 
+class ClaudeUsageEndpointTests(unittest.TestCase):
+    """The OAuth usage fetch tries api.anthropic.com first and keeps claude.ai
+    as a fallback: claude.ai answers some networks with a Cloudflare challenge
+    page, and one blocked host must not blind the meter."""
+
+    APIS = ("https://api.anthropic.com/api/oauth/usage",
+            "https://claude.ai/api/oauth/usage")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.credentials = os.path.join(tmp.name, "credentials.json")
+        with open(self.credentials, "w") as stream:
+            json.dump({"claudeAiOauth": {"accessToken": "tok"}}, stream)
+
+    def body(self):
+        return {
+            "five_hour": {"utilization": 13.0,
+                          "resets_at": "2026-11-18T05:00:00Z"},
+            "seven_day": {"utilization": 42.0,
+                          "resets_at": "2026-11-20T00:00:00Z"},
+        }
+
+    def response(self, payload):
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps(payload).encode()
+        return FakeResp()
+
+    def test_api_host_alone_when_it_answers(self):
+        urls = []
+
+        def fake_urlopen(req, timeout=0):
+            urls.append(req.full_url)
+            return self.response(self.body())
+
+        with mock.patch.object(claude_agent.urllib.request, "urlopen",
+                               side_effect=fake_urlopen):
+            usage = claude_agent.get_usage(self.credentials)
+
+        self.assertEqual(urls, [self.APIS[0]])
+        self.assertAlmostEqual(usage["session_pct"], 0.13, places=6)
+        self.assertAlmostEqual(usage["weekly_pct"], 0.42, places=6)
+
+    def test_challenge_page_falls_back_to_claude_ai(self):
+        urls = []
+
+        def fake_urlopen(req, timeout=0):
+            urls.append(req.full_url)
+            if len(urls) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 403, "Forbidden", {}, None)
+            return self.response(self.body())
+
+        with mock.patch.object(claude_agent.urllib.request, "urlopen",
+                               side_effect=fake_urlopen):
+            usage = claude_agent.get_usage(self.credentials)
+
+        self.assertEqual(urls, list(self.APIS))
+        self.assertAlmostEqual(usage["session_pct"], 0.13, places=6)
+
+    def test_both_hosts_failing_hides_the_meter(self):
+        urls = []
+
+        def fake_urlopen(req, timeout=0):
+            urls.append(req.full_url)
+            raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
+
+        with mock.patch.object(claude_agent.urllib.request, "urlopen",
+                               side_effect=fake_urlopen):
+            self.assertIsNone(claude_agent.get_usage(self.credentials))
+
+        self.assertEqual(urls, list(self.APIS))
+
+    def test_a_single_explicit_host_is_still_honoured(self):
+        urls = []
+
+        def fake_urlopen(req, timeout=0):
+            urls.append(req.full_url)
+            return self.response(self.body())
+
+        with mock.patch.object(claude_agent.urllib.request, "urlopen",
+                               side_effect=fake_urlopen):
+            claude_agent.get_usage(self.credentials,
+                                   usage_api="https://example.invalid/usage")
+
+        self.assertEqual(urls, ["https://example.invalid/usage"])
+
+
 class HookConfigTests(unittest.TestCase):
     def test_matcher_group_merge_removes_old_codelight_hooks_only(self):
         hooks = {

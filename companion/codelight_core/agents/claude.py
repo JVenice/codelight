@@ -13,7 +13,16 @@ from codelight_core.agents import base
 from codelight_core.timefmt import epoch, format_iso_countdown
 
 
-USAGE_API = "https://api.anthropic.com/api/oauth/usage"
+# Both hosts serve the same OAuth usage JSON. Claude Code talks to the
+# claude.ai one, but from some networks claude.ai answers with a Cloudflare
+# bot-challenge page (HTTP 403, "Just a moment…") while api.anthropic.com
+# returns the same document. Try the API host first and keep claude.ai as a
+# fallback, so one host being blocked cannot blind the meter.
+USAGE_APIS: tuple[str, ...] = (
+    "https://api.anthropic.com/api/oauth/usage",
+    "https://claude.ai/api/oauth/usage",
+)
+USAGE_API = USAGE_APIS[0]
 
 LOGO_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 50 50">'
@@ -69,7 +78,7 @@ def transcript_extractor(record: dict, tool_summary) -> tuple[str, object] | Non
 def build_integration(
     config: dict,
     *,
-    usage_api: str = USAGE_API,
+    usage_api: str | tuple[str, ...] = USAGE_APIS,
     log: Callable[[str], None] | None = None,
 ) -> base.AgentIntegration:
     """Config keys (~/.config/codelight/config.json, agents.claude):
@@ -166,7 +175,7 @@ class ClaudeAgent:
         self,
         credentials_path: str,
         *,
-        usage_api: str = USAGE_API,
+        usage_api: str | tuple[str, ...] = USAGE_APIS,
         log: Callable[[str], None] | None = None,
     ) -> None:
         self.credentials_path = credentials_path
@@ -184,13 +193,14 @@ class ClaudeAgent:
 def get_usage(
     credentials_path: str,
     *,
-    usage_api: str = USAGE_API,
+    usage_api: str | tuple[str, ...] = USAGE_APIS,
     log: Callable[[str], None] | None = None,
 ) -> dict | None:
     """Fetch Claude OAuth usage.
 
     Returns session/weekly usage percentages and reset metadata, or None when
-    credentials/API access are unavailable.
+    credentials/API access are unavailable. ``usage_api`` may be a single URL
+    or a sequence of them, tried in order until one answers.
     """
     creds = read_credentials(credentials_path)
     if creds is None:
@@ -204,23 +214,29 @@ def get_usage(
         print(f"[usage] could not read credentials: {e}", file=sys.stderr, flush=True)
         return None
 
-    req = urllib.request.Request(
-        usage_api,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "User-Agent": "claude-code/1.0.0",
-            "anthropic-beta": "oauth-2025-04-20",
-            "Accept": "application/json",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as r:
-            data = json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        print(f"[usage] HTTP {e.code}: {e.reason}", file=sys.stderr, flush=True)
-        return None
-    except Exception as e:
-        print(f"[usage] request error: {e}", file=sys.stderr, flush=True)
+    urls = (usage_api,) if isinstance(usage_api, str) else tuple(usage_api or USAGE_APIS)
+    data = None
+    for url in urls:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "User-Agent": "claude-code/1.0.0",
+                "anthropic-beta": "oauth-2025-04-20",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                data = json.loads(r.read())
+            break
+        except urllib.error.HTTPError as e:
+            print(f"[usage] HTTP {e.code}: {e.reason} ({url})",
+                  file=sys.stderr, flush=True)
+        except Exception as e:
+            print(f"[usage] request error: {e} ({url})",
+                  file=sys.stderr, flush=True)
+    if data is None:
         return None
 
     session = data.get("five_hour") or {}
