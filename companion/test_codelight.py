@@ -12,7 +12,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import ModuleType
 from unittest import mock
 
@@ -24,12 +24,14 @@ from codelight_core.agents import codex as codex_agent
 from codelight_core.agents import copilot as copilot_agent
 from codelight_core.agents import cursor as cursor_agent
 from codelight_core.agents import grok as grok_agent
+from codelight_core.agents import ollama as ollama_agent
 from codelight_core.agents import opencode as opencode_agent
 from codelight_core.state import CodelightState
 from codelight_core import auth as auth_core
 from codelight_core import dashboard_client
 from codelight_core import hooks as hooks_core
 from codelight_core import invocation as invocation_core
+from codelight_core import timefmt
 from codelight_core import conversation as conversation_core
 from codelight_core.conversation import ConversationRefresher
 from codelight_core import discovery as discovery_core
@@ -1221,8 +1223,12 @@ class UsagePollerTests(unittest.TestCase):
             )
 
             self.assertEqual(copilot.token(), "token")
-            self.assertEqual(set(registry.usage_fetchers()),
-                             {"claude", "codex", "copilot", "cursor", "opencode"})
+            # Grok is absent: its fetcher only registers with a management key.
+            # Ollama's registers unconditionally and resolves its credential
+            # per poll, so a key file added later needs no restart.
+            self.assertEqual(
+                set(registry.usage_fetchers()),
+                {"claude", "codex", "copilot", "cursor", "ollama", "opencode"})
             self.assertIsNotNone(usage)
             self.assertEqual(usage["used_credits"], 100)
 
@@ -2612,6 +2618,285 @@ class CursorIntegrationTests(unittest.TestCase):
     def test_session_id_accepts_cursor_conversation_id(self):
         self.assertEqual(
             hook_runtime.session_id({"conversation_id": "c1"}), "c1")
+
+
+class OllamaIntegrationTests(unittest.TestCase):
+    """Ollama Cloud is a usage meter and nothing else, reading GET /api/balance
+    (the replacement for the removed /api/usage quota fields, ollama/ollama#18829).
+    That response carries two shapes — dollar credits on current plans, and
+    session/weekly remaining_percent on legacy plans — and these pin the parts
+    easiest to get wrong: the 100-x inversion, deriving a percent only from real
+    dollars, and never clamping a figure the response legitimately sends out of
+    range."""
+
+    # Never a production hostname from a test.
+    BALANCE_URL = "http://ollama.invalid/api/balance"
+
+    def response(self, payload):
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps(payload).encode()
+        return FakeResp()
+
+    def fetch(self, payload, *, key="ollama-test-key", log=None):
+        """Run get_usage against a canned body, returning (usage, headers)."""
+        captured = {}
+
+        def fake_urlopen(req, timeout=0):
+            captured["headers"] = dict(req.headers)
+            captured["timeout"] = timeout
+            return self.response(payload)
+
+        with mock.patch.object(ollama_agent.urllib.request, "urlopen",
+                               side_effect=fake_urlopen):
+            usage = ollama_agent.get_usage(
+                key, balance_api=self.BALANCE_URL, log=log)
+        return usage, captured
+
+    def body(self, session=13.4, weekly=24.0,
+             session_reset="2026-10-09T00:00:00Z",
+             weekly_reset="2026-10-12T00:00:00Z"):
+        """Legacy pre-credits shape: Ollama's own remaining percents."""
+        return {
+            "included": {
+                "session": {"remaining_percent": session,
+                            "resets_at": session_reset},
+                "weekly": {"remaining_percent": weekly,
+                           "resets_at": weekly_reset},
+            },
+            "purchased": {"balance_usd": 0},
+        }
+
+    def credits_body(self, allowance=2.5, balance=2.43893):
+        """Current-plan shape: dollar credits, percent derived."""
+        return {
+            "included": {
+                "balance_usd": balance,
+                "allowance_usd": allowance,
+                "period": {"from": "2026-09-22T09:45:23Z",
+                           "until": "2026-10-22T09:45:23Z"},
+            },
+            "purchased": {"balance_usd": 4.99759},
+        }
+
+    def test_legacy_percents_invert_and_keep_their_resets(self):
+        usage, captured = self.fetch(self.body())
+
+        # Ollama sends REMAINING, every other meter here is USED, so 13.4%
+        # remaining is 0.866 used. Reading it verbatim would invert the bar.
+        self.assertEqual(usage["session_pct"], 0.866)
+        self.assertEqual(usage["weekly_pct"], 0.76)
+        # Resets are the provider's own timestamps — nothing derived.
+        self.assertEqual(usage["session_reset_at"],
+                         timefmt.epoch("2026-10-09T00:00:00Z"))
+        self.assertEqual(usage["weekly_reset_at"],
+                         timefmt.epoch("2026-10-12T00:00:00Z"))
+        self.assertIsInstance(usage["session_reset"], str)
+        self.assertIsInstance(usage["weekly_reset"], str)
+
+        self.assertEqual(captured["headers"]["Authorization"],
+                         "Bearer ollama-test-key")
+        self.assertEqual(captured["headers"]["Accept"], "application/json")
+        self.assertEqual(captured["headers"]["User-agent"], "codelight")
+        self.assertEqual(captured["timeout"], 10)
+
+    def test_credit_plan_derives_percent_from_real_dollars(self):
+        usage, _ = self.fetch(self.credits_body())
+
+        # (2.5 - 2.43893) / 2.5 = 0.024428 -> ~2.4% used, matching the
+        # dashboard's "2.4% used". Both sides are dollars from one response.
+        self.assertAlmostEqual(usage["monthly_pct"], 0.024428, places=6)
+        self.assertEqual(usage["monthly_reset_at"],
+                         timefmt.epoch("2026-10-22T09:45:23Z"))
+        # The legacy windows are absent on a credit plan, so their bars hide.
+        self.assertNotIn("session_pct", usage)
+        self.assertNotIn("weekly_pct", usage)
+
+    def test_credit_percent_is_not_clamped(self):
+        """Overspend (>100% used) and a balance above the allowance (<0% used)
+        are both states the response really carries. Clamping would make
+        'exactly empty' indistinguishable from 'more than the allowance'."""
+        over, _ = self.fetch(self.credits_body(allowance=2.5, balance=-0.5))
+        self.assertGreater(over["monthly_pct"], 1.0)
+
+        under, _ = self.fetch(self.credits_body(allowance=2.5, balance=5.0))
+        self.assertLess(under["monthly_pct"], 0.0)
+
+    def test_missing_or_unreadable_window_drops_only_that_bar(self):
+        body = self.body()
+        del body["included"]["session"]
+        usage, _ = self.fetch(body)
+        self.assertIn("weekly_pct", usage)
+        self.assertNotIn("session_pct", usage)
+
+        # Present but not a usable number: same treatment, so the bar
+        # disappears instead of reading 0%.
+        for broken in (None, "13.4", True, {}):
+            body = self.body()
+            body["included"]["weekly"]["remaining_percent"] = broken
+            usage, _ = self.fetch(body)
+            self.assertIn("session_pct", usage, broken)
+            self.assertNotIn("weekly_pct", usage, broken)
+
+    def test_out_of_range_remaining_percent_yields_no_percentage(self):
+        """150 would convert to -50% used and -20 to 120% — a misleading window
+        built from a figure nothing supports. The reset survives."""
+        usage, _ = self.fetch(self.body(session=150.0, weekly=-20.0))
+        self.assertNotIn("session_pct", usage)
+        self.assertNotIn("weekly_pct", usage)
+        self.assertIn("session_reset_at", usage)
+        self.assertIn("weekly_reset_at", usage)
+
+    def test_zero_or_negative_allowance_has_no_denominator(self):
+        for allowance in (0, -1):
+            usage, _ = self.fetch(self.credits_body(allowance=allowance))
+            self.assertIsNone(usage, allowance)
+
+    def test_every_failure_hides_the_meter(self):
+        # No credential: not even a request.
+        with mock.patch.object(ollama_agent.urllib.request, "urlopen",
+                               side_effect=AssertionError("must not call")):
+            self.assertIsNone(ollama_agent.get_usage(""))
+
+        error = urllib.error.HTTPError(
+            self.BALANCE_URL, 401, "Unauthorized", {}, None)
+        timeout = TimeoutError("timed out")
+        try:
+            for failure in (error, timeout):
+                with mock.patch.object(ollama_agent.urllib.request, "urlopen",
+                                       side_effect=failure):
+                    self.assertIsNone(ollama_agent.get_usage(
+                        "bad-key", balance_api=self.BALANCE_URL), failure)
+        finally:
+            error.close()
+
+        # Malformed body, wrong shape, and a response with no usable window.
+        class Garbage:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b"<html>not json</html>"
+
+        with mock.patch.object(ollama_agent.urllib.request, "urlopen",
+                               return_value=Garbage()):
+            self.assertIsNone(ollama_agent.get_usage(
+                "k", balance_api=self.BALANCE_URL))
+        for payload in ([], {"included": "nope"}, {}, {"included": {}},
+                        {"included": {"session": {}}}):
+            usage, _ = self.fetch(payload)
+            self.assertIsNone(usage, payload)
+
+    def test_neither_the_key_nor_the_response_body_is_logged(self):
+        lines = []
+        key = "***"
+        self.fetch(self.body(), key=key, log=lines.append)
+
+        error = urllib.error.HTTPError(
+            self.BALANCE_URL, 402, "Payment Required", {},
+            io.BytesIO(b'{"error":"account suspended for user@example.com"}'))
+        try:
+            with mock.patch.object(ollama_agent.urllib.request, "urlopen",
+                                   side_effect=error):
+                ollama_agent.get_usage(key, balance_api=self.BALANCE_URL,
+                                       log=lines.append)
+        finally:
+            error.close()
+
+        joined = "\n".join(lines)
+        self.assertTrue(joined)
+        self.assertNotIn(key, joined)
+        self.assertNotIn("suspended", joined)
+        self.assertNotIn("example.com", joined)
+        self.assertIn("402", joined)
+
+    def test_api_key_prefers_env_then_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = os.path.join(tmp, "ollama-key")
+            with open(key_file, "w") as stream:
+                stream.write("from-file\n")
+
+            with mock.patch.dict(os.environ, {"OLLAMA_API_KEY": "from-env"}):
+                self.assertEqual(ollama_agent.api_key(key_file), "from-env")
+            with mock.patch.dict(os.environ, {"OLLAMA_API_KEY": ""}):
+                self.assertEqual(ollama_agent.api_key(key_file), "from-file")
+                self.assertEqual(ollama_agent.api_key(""), "")
+                self.assertEqual(
+                    ollama_agent.api_key(os.path.join(tmp, "gone")), "")
+
+    def test_derived_limits_render_both_bars_with_real_resets(self):
+        """Both windows reach the state layer with their provider-published
+        reset countdowns, and the snapshot labels them the way clients show
+        them. The resets are relative to now on purpose: a hardcoded date
+        becomes a past reset once the wall clock passes it, and a past reset
+        renders as '--' (which is what broke this test)."""
+        session_reset = datetime.now(timezone.utc) + timedelta(hours=5)
+        weekly_reset = datetime.now(timezone.utc) + timedelta(days=3)
+        to_iso = lambda d: d.strftime("%Y-%m-%dT%H:%M:%SZ")
+        state = CodelightState(
+            default_agent_id="claude",
+            agent_registry=codelight.AGENT_REGISTRY,
+            idle_window=600,
+            idle_window_waiting=30,
+        )
+        usage, _ = self.fetch(self.body(
+            session_reset=to_iso(session_reset),
+            weekly_reset=to_iso(weekly_reset)))
+        state.update_usage(usages={"ollama": usage})
+
+        entry = state.status_snapshot()["per_agent_usage"]["ollama"]
+        self.assertEqual(entry["agent_display"], "Ollama")
+        limits = [(lim["label"], lim["pct"], lim["reset_at"])
+                  for lim in entry["limits"]]
+        # Epochs are deterministic; the countdown string is not (it is relative
+        # to the wall clock), so it is asserted only for shape.
+        self.assertEqual(limits, [
+            ("Weekly", 0.76, timefmt.epoch(to_iso(weekly_reset))),
+            ("Session", 0.866, timefmt.epoch(to_iso(session_reset))),
+        ])
+        for lim in entry["limits"]:
+            self.assertIsInstance(lim["reset"], str)
+            self.assertNotEqual(lim["reset"], "--")
+            self.assertNotEqual(lim["reset"], "")
+
+    def test_credit_plan_renders_a_single_monthly_bar(self):
+        """A credit plan has one window, so the snapshot carries one limit and
+        the clients show a monthly bar rather than a session/weekly pair."""
+        state = CodelightState(
+            default_agent_id="claude",
+            agent_registry=codelight.AGENT_REGISTRY,
+            idle_window=600,
+            idle_window_waiting=30,
+        )
+        usage, _ = self.fetch(self.credits_body())
+        state.update_usage(usages={"ollama": usage})
+
+        entry = state.status_snapshot()["per_agent_usage"]["ollama"]
+        self.assertEqual([lim["label"] for lim in entry["limits"]],
+                         ["Monthly"])
+        self.assertAlmostEqual(entry["limits"][0]["pct"], 0.024428, places=6)
+
+    def test_registry_exposes_ollama_as_a_usage_only_agent(self):
+        registry = codelight._new_agent_registry()
+        self.assertIn("ollama", registry.supported_agent_ids())
+        self.assertIn("ollama", registry.usage_fetchers())
+        # Usage only: no session detection, no hooks, no conversation. A local
+        # `ollama` server is not a coding-agent session.
+        self.assertEqual(registry.executables_by_agent().get("ollama", ()), ())
+        meta = registry.client_metadata("vscode")["ollama"]
+        self.assertFalse(meta["conversation"])
+        self.assertFalse(meta["prompt_capable"])
+        self.assertFalse(meta["budget_settable"])
+
+        # The kill switch mirrors agents.cursor.usage.
+        off = AgentRegistry(agents_config={"ollama": {"usage": False}})
+        self.assertNotIn("ollama", off.usage_fetchers())
+
+    def test_usage_summary_pairs_session_and_weekly(self):
+        self.assertEqual(
+            usage_summary(usages={"ollama": {"session_pct": 0.134,
+                                             "weekly_pct": 0.24}},
+                          display_name=lambda _a: "Ollama"),
+            "Ollama 13%/24%")
 
 
 class HookConfigTests(unittest.TestCase):
