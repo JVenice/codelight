@@ -289,6 +289,9 @@ class CodelightState:
             limits = self._usage_limits(usage)
             if limits:
                 entry["limits"] = limits
+            balance = self._usage_balance(usage)
+            if balance:
+                entry["balance"] = balance
             per_agent_usage[agent_id] = entry
         return per_agent_usage
 
@@ -352,6 +355,32 @@ class CodelightState:
             "reset": usage.get(f"{prefix}_reset", "--"),
             "reset_at": usage.get(f"{prefix}_reset_at", 0),
         }
+
+    @staticmethod
+    def _usage_balance(usage: dict[str, Any]) -> dict[str, Any] | None:
+        """The provider's own balance, normalized for clients — or None.
+
+        A few providers (Charm Hyper, and any future prepaid-credit meter) report
+        a balance with no window at all: there is no allowance to divide by, so
+        no percentage and no reset exist and none may be invented. Such a meter
+        therefore contributes **no** `limits` entry — a bar needs a pct, and a
+        fabricated one would put a number under a label it does not mean.
+
+        Instead the fetcher's own figure and unit are passed through as
+        ``{"text": <what the vendor reported, e.g. "249 HC">}`` plus the numeric
+        form when the vendor sent one (``hc`` / ``usd``). Clients that know the
+        shape draw a text row; a client that does not ignores the key entirely,
+        so nothing anywhere shows a wrong number.
+        """
+        text = usage.get("balance_display")
+        if not isinstance(text, str) or not text.strip():
+            return None
+        balance: dict[str, Any] = {"text": text.strip()}
+        for key, out in (("balance_hc", "hc"), ("balance_usd", "usd")):
+            value = usage.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                balance[out] = float(value)
+        return balance
 
     def set_agent_capability(
         self,

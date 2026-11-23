@@ -19,6 +19,9 @@ internal data class AgentUsage(
     val rateLimitResetCreditsAvailableCount: Int? = null,
     val budgetUsd: Double = 0.0,
     val spentUsd: Double = 0.0,
+    // A provider-reported balance with no window (Charm Hyper): text to show as
+    // a row, because there is no pct to draw a bar from and none is invented.
+    val balance: String? = null,
 )
 
 internal fun loadAgentUsage(prefs: SharedPreferences, now: Long): List<AgentUsage> {
@@ -94,6 +97,8 @@ internal fun loadAgentUsage(prefs: SharedPreferences, now: Long): List<AgentUsag
             },
             budgetUsd = value?.optDouble("budget_usd", 0.0) ?: 0.0,
             spentUsd = value?.optDouble("spent_usd", 0.0) ?: 0.0,
+            balance = value?.optJSONObject("balance")?.optString("text")
+                ?.trim()?.takeIf { it.isNotEmpty() },
         )
     }.sortedWith(compareByDescending<AgentUsage> { it.id == activeId }
         .thenByDescending { statusRank(it.status) }

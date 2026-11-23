@@ -393,6 +393,192 @@ Example:
 }
 ```
 
+## OpenRouter (`agents.openrouter`)
+
+Keys:
+
+- `api_key_file` (string): file containing an OpenRouter API key, used for the
+  usage meter (or set `OPENROUTER_API_KEY`).
+  - Default: empty (no meter)
+- `usage` (boolean): show the usage meter. Default: `true`.
+
+OpenRouter is a **usage meter and nothing else** — no status, permissions,
+questions, conversation or hooks. Like the other model-host meters it declares
+no `executables`: probing for a binary would only produce a permanently-idle
+card.
+
+Behavior and quirks:
+
+- **Usage meter:** the **per-key monthly spend cap** from
+  `GET /api/v1/key` — `(limit - limit_remaining) / limit`, reset derived from
+  the response's `"monthly"` cadence (it carries no reset timestamp). A key with
+  no cap (`limit: null`) has no monthly scope to measure, so the meter hides
+  rather than showing a ratio the label would contradict.
+- Deliberately **not** the account balance from `GET /api/v1/credits`: those are
+  lifetime totals, so the ratio creeps toward 100% forever and never resets —
+  misleading under a "Monthly" label. It is logged for context only.
+- Fails closed: no key, rejected key, changed schema or offline host all hide the
+  meter instead of showing a number.
+
+Example:
+
+```json
+{
+  "agents": {
+    "openrouter": {
+      "api_key_file": "~/.config/codelight/openrouter-api-key"
+    }
+  }
+}
+```
+
+## z.ai (`agents.zai`)
+
+Keys:
+
+- `api_key_file` (string): file containing a z.ai API key, used for the usage
+  meter (or set `ZAI_API_KEY`).
+  - Default: empty (no meter)
+- `usage` (boolean): show the usage meter. Default: `true`.
+
+A model host, not a coding agent: usage only, no status, hooks, transcripts or
+`executables`.
+
+Behavior and quirks:
+
+- **Usage meter:** the plan's **5-hour and weekly** windows from
+  `GET /api/monitor/usage/quota/limit`, including a real weekly reset countdown.
+  `percentage` is already a percent *used*; `nextResetTime` is epoch
+  milliseconds.
+- The endpoint's undocumented `unit`/`number` pair is **deliberately not
+  decoded**: windows are ordered by total allowance (the smaller allowance is
+  the shorter window), and every raw limit is logged each poll so a mis-mapping
+  is visible rather than silent.
+- Fails closed on anything unexpected, like the other undocumented-endpoint
+  meters.
+
+Example:
+
+```json
+{
+  "agents": {
+    "zai": {
+      "api_key_file": "~/.config/codelight/zai-api-key"
+    }
+  }
+}
+```
+
+## Cline / ClinePass (`agents.cline`)
+
+Keys:
+
+- `api_key_file` (string): file containing a Cline API key (app.cline.bot →
+  Account → API Keys), used for the usage meter (or set `CLINE_API_KEY`).
+  - Default: empty (no meter)
+- `usage` (boolean): show the usage meter. Default: `true`.
+
+Cline is a coding agent, but this meter reports the **account's subscription
+windows** rather than a session, so the integration is usage-only: no hooks, no
+listener, no transcripts, no `executables`.
+
+Behavior and quirks:
+
+- **Usage meter:** five-hour, weekly and monthly windows from
+  `GET /api/v1/users/me/plan/usage-limits`, with per-window reset countdowns
+  (`resetsAt` is ISO-8601, absent while a window is at 0%).
+- This endpoint is **not in Cline's public API reference** — it is used by the
+  Cline dashboard — so the parse is deliberately narrow and fails closed.
+- A successful **`null` body is meaningful**: the account has no active
+  ClinePass, so the meter hides instead of reading 0%.
+- The durable credential is the API key. Local ClinePass OAuth tokens
+  (`~/.cline/data/settings/providers.json`, WorkOS OAuth, ~1h lifetime) are not
+  used: they would need refresh handling.
+
+Example:
+
+```json
+{
+  "agents": {
+    "cline": {
+      "api_key_file": "~/.config/codelight/cline-api-key"
+    }
+  }
+}
+```
+
+## Charm Hyper (`agents.hyper`)
+
+Keys:
+
+- `api_key_file` (string): file containing a Charm Hyper API key
+  (hyper.charm.land → dashboard, prefixed `sk-hyper-`), used for the usage
+  meter (or set `HYPER_API_KEY`).
+  - Default: empty (no meter)
+- `usage` (boolean): show the usage meter. Default: `true`.
+
+Hyper is Charm's coding-optimized inference provider and the official provider
+for Crush — a model host, not a coding agent — so this is usage-only: no status,
+hooks, permissions, questions, transcripts or `executables`. Crush is the agent,
+and following *its* session is a separate integration.
+
+Behavior and quirks:
+
+- **Balance only, deliberately.** `GET /v1/credits` answers
+  `{"balance": 100}` — Hypercredits (HC) left for the team — or `balance_usd`
+  for a team with hypercredit display switched off. There is no allowance, plan,
+  window or reset in the response, and Hyper publishes none on its API either,
+  so **none is inferred**: no `*_pct`, no reset countdown, no plan label. That
+  includes *not* dividing by Hyper's documented free 100 HC/month: a balance
+  pools that grant with prepaid bundles that never expire and with whatever an
+  earlier cycle left behind, so `grant - balance` is not "spent this cycle" —
+  the mislabelled-ratio failure the OpenRouter and Ollama meters above already
+  guard against.
+- **Verified live 2026-10-16** with this account's key: `{"balance": 250}` →
+  `{"balance_hc": 250.0, "balance_display": "250 HC"}`, no `limits`, no reset —
+  which is what the daemon serves clients in `per_agent_usage.hyper`. A rejected
+  key fails closed (`HTTP 401`). The `balance_usd` arm has not been observed
+  live (it only reaches teams with hypercredit display off).
+- **Related:** every `/v1/chat/completions`
+  reply carries the account's own accounting in `usage` —
+  `usage.cost.hypercredits` for that request and
+  `usage.remaining.hypercredits` for the balance after it (observed live). That
+  is a per-request figure, not a quota window, so it is not used by the meter,
+  but a client that wants a live balance can read it without a second call.
+- **It is the only account route an API key can reach.** Checked 2026-10-16:
+  `/v1/usage`, `/v1/me`, `/v1/account`, `/v1/plan`, `/v1/subscription`,
+  `/v1/billing` and `/v1/limits` (and their `/api/v1/` twins) are 404;
+  `/v1/credits` and `/v1/teams` answer 401 without a key, `/v1/models` and
+  `/api/v1/provider` are public.
+- **No bar, and no invented one.** Clients draw `limits` (label / pct / reset)
+  bars, and a balance is not a percentage, so instead the state layer normalizes
+  the fetcher's own figure into a **`balance`** entry —
+  `{"text": "249 HC", "hc": 249.0}` — and the clients (KDE, GNOME, VSCode,
+  Android + its Glance widget, and the CLI text view) render it as a plain text
+  row. A client that does not know the key ignores it, so nothing anywhere shows
+  a wrong number, and no `pct` is ever manufactured from a balance.
+- Auth is `Authorization: Bearer sk-hyper-…`. Key resolution is
+  `HYPER_API_KEY`, then `agents.hyper.api_key_file`, re-read on every poll, so
+  creating the file later starts the meter without a restart; the key and the
+  response body are never logged.
+- Fails closed on no key, a rejected key, Hyper's `{"error": {...}}` envelope, a
+  non-numeric or missing balance, or an offline host.
+- Like the other model-host meters it sits outside the ESP8266 screen's six
+  branding slots (registry order is alphabetical: `claude, cline, codex,
+  copilot, cursor, grok`), so its logo pool entry is the desktop/web/KDE one only.
+
+Example:
+
+```json
+{
+  "agents": {
+    "hyper": {
+      "api_key_file": "~/.config/codelight/hyper-api-key"
+    }
+  }
+}
+```
+
 ## Combined example
 
 ```json

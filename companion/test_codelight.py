@@ -21,11 +21,15 @@ import codelight
 from codelight_core.agents import base as agents_base
 from codelight_core.agents import claude as claude_agent
 from codelight_core.agents import codex as codex_agent
+from codelight_core.agents import cline as cline_agent
 from codelight_core.agents import copilot as copilot_agent
 from codelight_core.agents import cursor as cursor_agent
 from codelight_core.agents import grok as grok_agent
+from codelight_core.agents import hyper as hyper_agent
 from codelight_core.agents import ollama as ollama_agent
 from codelight_core.agents import opencode as opencode_agent
+from codelight_core.agents import openrouter as openrouter_agent
+from codelight_core.agents import zai as zai_agent
 from codelight_core.state import CodelightState
 from codelight_core import auth as auth_core
 from codelight_core import dashboard_client
@@ -1224,11 +1228,12 @@ class UsagePollerTests(unittest.TestCase):
 
             self.assertEqual(copilot.token(), "token")
             # Grok is absent: its fetcher only registers with a management key.
-            # Ollama's registers unconditionally and resolves its credential
-            # per poll, so a key file added later needs no restart.
+            # Ollama's and Hyper's register unconditionally and resolve their
+            # credential per poll, so a key file added later needs no restart.
             self.assertEqual(
                 set(registry.usage_fetchers()),
-                {"claude", "codex", "copilot", "cursor", "ollama", "opencode"})
+                {"claude", "codex", "copilot", "cursor", "hyper", "ollama",
+                 "opencode", "openrouter", "zai", "cline"})
             self.assertIsNotNone(usage)
             self.assertEqual(usage["used_credits"], 100)
 
@@ -2897,6 +2902,686 @@ class OllamaIntegrationTests(unittest.TestCase):
                                              "weekly_pct": 0.24}},
                           display_name=lambda _a: "Ollama"),
             "Ollama 13%/24%")
+
+
+class ClineIntegrationTests(unittest.TestCase):
+    """Cline is usage-only, reading GET /users/me/plan/usage-limits. The live
+    API (verified 2026-10-09) wraps the limits in a `data` envelope with a
+    `success` flag; the 2026-10-08 third-party docs described a bare body.
+    These pin both shapes and the fail-closed behavior."""
+
+    USAGE_URL = "http://cline.invalid/api/v1/users/me/plan/usage-limits"
+
+    def response(self, payload):
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps(payload).encode()
+        return FakeResp()
+
+    def fetch(self, payload, *, key="cline-test-key", log=None):
+        captured = {}
+
+        def fake_urlopen(req, timeout=0):
+            captured["headers"] = dict(req.headers)
+            captured["timeout"] = timeout
+            return self.response(payload)
+
+        with mock.patch.object(cline_agent.urllib.request, "urlopen",
+                               side_effect=fake_urlopen):
+            usage = cline_agent.get_usage(
+                key, usage_api=self.USAGE_URL, log=log)
+        return usage, captured
+
+    def wrapped_body(self):
+        """The live shape: limits nested under `data`. No `resetsAt` while a
+        window sits at 0% used."""
+        return {
+            "data": {"limits": [
+                {"type": "five_hour", "percentUsed": 0},
+                {"type": "weekly", "percentUsed": 0},
+                {"type": "monthly", "percentUsed": 0},
+            ]},
+            "success": True,
+        }
+
+    def bare_body(self):
+        """The documented shape: a top-level `limits` list with resets."""
+        return {"limits": [
+            {"type": "five_hour", "percentUsed": 12.5,
+             "resetsAt": "2026-10-09T00:00:00Z"},
+            {"type": "weekly", "percentUsed": 40.0,
+             "resetsAt": "2026-10-12T00:00:00Z"},
+        ]}
+
+    def test_live_data_envelope_parses_all_three_windows(self):
+        usage, captured = self.fetch(self.wrapped_body())
+
+        self.assertEqual(usage["session_pct"], 0.0)
+        self.assertEqual(usage["weekly_pct"], 0.0)
+        self.assertEqual(usage["monthly_pct"], 0.0)
+        # 0% used carries no reset timestamp on the live response.
+        self.assertNotIn("session_reset", usage)
+
+        self.assertEqual(captured["headers"]["Authorization"],
+                         "Bearer cline-test-key")
+        self.assertEqual(captured["headers"]["Accept"], "application/json")
+        self.assertEqual(captured["headers"]["User-agent"], "codelight")
+        self.assertEqual(captured["timeout"], 10)
+
+    def test_documented_bare_shape_still_parses(self):
+        usage, _ = self.fetch(self.bare_body())
+
+        self.assertEqual(usage["session_pct"], 0.125)
+        self.assertEqual(usage["weekly_pct"], 0.4)
+        self.assertEqual(usage["session_reset_at"],
+                         timefmt.epoch("2026-10-09T00:00:00Z"))
+        self.assertIsInstance(usage["session_reset"], str)
+        self.assertNotIn("monthly_pct", usage)
+
+    def test_every_failure_hides_the_meter(self):
+        with mock.patch.object(cline_agent.urllib.request, "urlopen",
+                               side_effect=AssertionError("must not call")):
+            self.assertIsNone(cline_agent.get_usage(""))
+
+        error = urllib.error.HTTPError(
+            self.USAGE_URL, 401, "Unauthorized", {}, None)
+        timeout = TimeoutError("timed out")
+        try:
+            for failure in (error, timeout):
+                with mock.patch.object(cline_agent.urllib.request, "urlopen",
+                                       side_effect=failure):
+                    self.assertIsNone(cline_agent.get_usage(
+                        "bad-key", usage_api=self.USAGE_URL), failure)
+        finally:
+            error.close()
+
+        class Garbage:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b"<html>not json</html>"
+
+        with mock.patch.object(cline_agent.urllib.request, "urlopen",
+                               return_value=Garbage()):
+            self.assertIsNone(cline_agent.get_usage(
+                "k", usage_api=self.USAGE_URL))
+        # An empty plan response (no active ClinePass) hides the meter.
+        for payload in (None, {}, [], {"data": None},
+                        {"data": {"limits": []}},
+                        {"limits": [{"type": "unknown_window",
+                                     "percentUsed": 5}]}):
+            with mock.patch.object(cline_agent.urllib.request, "urlopen",
+                                   return_value=self.response(payload)):
+                self.assertIsNone(cline_agent.get_usage(
+                    "k", usage_api=self.USAGE_URL), payload)
+
+    def test_neither_the_key_nor_the_response_body_is_logged(self):
+        lines = []
+        key = "***"
+        self.fetch(self.wrapped_body(), key=key, log=lines.append)
+
+        error = urllib.error.HTTPError(
+            self.USAGE_URL, 403, "Forbidden", {},
+            io.BytesIO(b'{"error":"revoked for user@example.com"}'))
+        try:
+            with mock.patch.object(cline_agent.urllib.request, "urlopen",
+                                   side_effect=error):
+                cline_agent.get_usage(key, usage_api=self.USAGE_URL,
+                                      log=lines.append)
+        finally:
+            error.close()
+
+        joined = "\n".join(lines)
+        self.assertNotIn(key, joined)
+        self.assertNotIn("revoked", joined)
+        self.assertNotIn("example.com", joined)
+        self.assertIn("403", joined)
+
+    def test_registry_exposes_cline_as_a_usage_only_agent(self):
+        registry = codelight._new_agent_registry()
+        self.assertIn("cline", registry.supported_agent_ids())
+        self.assertIn("cline", registry.usage_fetchers())
+        # Usage only: no session detection, no hooks, no conversation.
+        self.assertEqual(registry.executables_by_agent().get("cline", ()), ())
+        meta = registry.client_metadata("vscode")["cline"]
+        self.assertFalse(meta["conversation"])
+        self.assertFalse(meta["prompt_capable"])
+
+        off = AgentRegistry(agents_config={"cline": {"usage": False}})
+        self.assertNotIn("cline", off.usage_fetchers())
+
+
+class OpenRouterIntegrationTests(unittest.TestCase):
+    """OpenRouter is usage-only, reading GET /api/v1/key. The bar is the KEY's
+    monthly spend cap, not the account's lifetime credit ratio: the cap resets
+    monthly (what "usage now" means), the lifetime ratio creeps toward 100%
+    forever. Regression guard for the 92%-vs-25% mix-up."""
+
+    KEY_URL = "http://openrouter.invalid/api/v1/key"
+    CREDITS_URL = "http://openrouter.invalid/api/v1/credits"
+
+    def response(self, payload):
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps(payload).encode()
+        return FakeResp()
+
+    def fetch(self, payload, *, key="or-test-key", log=None, now=None,
+              credits=None):
+        captured = {"urls": []}
+
+        def fake_urlopen(req, timeout=0):
+            url = req.full_url
+            captured["urls"].append(url)
+            if url == self.CREDITS_URL:
+                return self.response(credits if credits is not None else {})
+            captured["headers"] = dict(req.headers)
+            captured["timeout"] = timeout
+            return self.response(payload)
+
+        with mock.patch.object(openrouter_agent.urllib.request, "urlopen",
+                               side_effect=fake_urlopen):
+            usage = openrouter_agent.get_usage(
+                key, key_api=self.KEY_URL, credits_api=self.CREDITS_URL,
+                log=log, now=now)
+        return usage, captured
+
+    def key_body(self, limit=50, remaining=37.483947242, reset="monthly"):
+        return {"data": {
+            "label": "sk-or-v1-5ab...5ad",
+            "limit": limit,
+            "limit_remaining": remaining,
+            "limit_reset": reset,
+            "usage_monthly": 12.516052758,
+        }}
+
+    def test_bar_is_the_monthly_key_cap_not_the_lifetime_balance(self):
+        now = datetime(2026, 10, 9, tzinfo=timezone.utc)
+        usage, captured = self.fetch(self.key_body(), now=now)
+
+        # (50 - 37.483947242) / 50 = 0.250321, matching usage_monthly/limit.
+        self.assertAlmostEqual(usage["monthly_pct"], 0.25032105516, places=6)
+        # Never the 92% lifetime account ratio.
+        self.assertNotAlmostEqual(usage["monthly_pct"], 0.92, places=2)
+        self.assertEqual(usage["monthly_reset_at"],
+                         timefmt.epoch("2026-11-01T00:00:00Z"))
+        self.assertIsInstance(usage["monthly_reset"], str)
+        self.assertNotEqual(usage["monthly_reset"], "--")
+
+        self.assertEqual(captured["headers"]["Authorization"],
+                         "Bearer or-test-key")
+        self.assertEqual(captured["timeout"], 10)
+
+    def test_reset_rolls_over_the_year_at_december(self):
+        now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+        usage, _ = self.fetch(self.key_body(), now=now)
+        self.assertEqual(usage["monthly_reset_at"],
+                         timefmt.epoch("2027-01-01T00:00:00Z"))
+
+    def test_no_cap_hides_the_meter(self):
+        # An unlimited key has no monthly scope; it must not fall back to the
+        # lifetime account ratio.
+        for payload in (self.key_body(limit=None),
+                        self.key_body(limit=0, remaining=0),
+                        self.key_body(remaining=None)):
+            usage, _ = self.fetch(payload)
+            self.assertIsNone(usage, payload)
+
+    def test_daily_cap_parses_but_carries_no_reset(self):
+        usage, _ = self.fetch(self.key_body(reset="daily"))
+        self.assertAlmostEqual(usage["monthly_pct"], 0.25032105516, places=6)
+        self.assertNotIn("monthly_reset_at", usage)
+
+    def test_every_failure_hides_the_meter(self):
+        with mock.patch.object(openrouter_agent.urllib.request, "urlopen",
+                               side_effect=AssertionError("must not call")):
+            self.assertIsNone(openrouter_agent.get_usage(""))
+
+        error = urllib.error.HTTPError(
+            self.KEY_URL, 401, "Unauthorized", {}, None)
+        timeout = TimeoutError("timed out")
+        try:
+            for failure in (error, timeout):
+                with mock.patch.object(openrouter_agent.urllib.request,
+                                       "urlopen", side_effect=failure):
+                    self.assertIsNone(openrouter_agent.get_usage(
+                        "bad-key", key_api=self.KEY_URL), failure)
+        finally:
+            error.close()
+
+        class Garbage:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b"<html>not json</html>"
+
+        with mock.patch.object(openrouter_agent.urllib.request, "urlopen",
+                               return_value=Garbage()):
+            self.assertIsNone(openrouter_agent.get_usage(
+                "k", key_api=self.KEY_URL))
+        for payload in ([], {"data": None}, {"data": {}}):
+            usage, _ = self.fetch(payload)
+            self.assertIsNone(usage, payload)
+
+    def test_account_balance_is_context_only_and_never_the_bar(self):
+        credits = {"data": {"total_credits": 210, "total_usage": 193.206915654}}
+        lines = []
+        usage, _ = self.fetch(self.key_body(), log=lines.append,
+                              credits=credits)
+
+        self.assertAlmostEqual(usage["monthly_pct"], 0.25032105516, places=6)
+        joined = "\n".join(lines)
+        # The 92% lifetime ratio is logged for context...
+        self.assertIn("92%", joined)
+        self.assertIn("lifetime", joined)
+        # ...but the bar is the 25% monthly figure.
+        self.assertIn("25%", joined)
+        self.assertNotAlmostEqual(usage["monthly_pct"], 0.92, places=2)
+
+    def test_neither_the_key_nor_the_response_body_is_logged(self):
+        lines = []
+        key = "***"
+        self.fetch(self.key_body(), key=key, log=lines.append)
+
+        error = urllib.error.HTTPError(
+            self.KEY_URL, 403, "Forbidden", {},
+            io.BytesIO(b'{"error":"revoked for user@example.com"}'))
+        try:
+            with mock.patch.object(openrouter_agent.urllib.request, "urlopen",
+                                   side_effect=error):
+                openrouter_agent.get_usage(key, key_api=self.KEY_URL,
+                                           log=lines.append)
+        finally:
+            error.close()
+
+        joined = "\n".join(lines)
+        self.assertNotIn(key, joined)
+        self.assertNotIn("revoked", joined)
+        self.assertNotIn("example.com", joined)
+        self.assertIn("403", joined)
+
+
+class HyperIntegrationTests(unittest.TestCase):
+    """Charm Hyper is usage-only and **balance-only**: GET /v1/credits returns
+    `{"balance": 100}` in Hypercredits (or `balance_usd` when a team has
+    hypercredit display off) and nothing else, so the meter must emit no
+    percentage and no reset. These pin that restraint — a future change that
+    "helpfully" divides the balance by Hyper's free 100 HC/month grant, or
+    invents a reset, fails here."""
+
+    CREDITS_URL = "http://hyper.invalid/v1/credits"
+
+    def response(self, payload):
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps(payload).encode()
+        return FakeResp()
+
+    def fetch(self, payload, *, key="sk-hyper-test", log=None):
+        captured = {}
+
+        def fake_urlopen(req, timeout=0):
+            captured["headers"] = dict(req.headers)
+            captured["url"] = req.full_url
+            captured["timeout"] = timeout
+            return self.response(payload)
+
+        with mock.patch.object(hyper_agent.urllib.request, "urlopen",
+                               side_effect=fake_urlopen):
+            usage = hyper_agent.get_usage(key, credits_api=self.CREDITS_URL,
+                                          log=log)
+        return usage, captured
+
+    def test_hypercredit_balance_becomes_a_balance_and_no_window(self):
+        usage, captured = self.fetch({"balance": 100})
+
+        self.assertEqual(usage["balance_hc"], 100.0)
+        self.assertEqual(usage["balance_display"], "100 HC")
+        # Bearer auth against the documented route.
+        self.assertEqual(captured["url"], self.CREDITS_URL)
+        self.assertTrue(captured["headers"]["Authorization"].endswith(
+            "sk-hyper-test"))
+        # The point of this meter: a balance is not a window. No percentage and
+        # no reset may be invented from it.
+        self.assertEqual(
+            [k for k in usage if k.endswith("_pct") or k.endswith("_reset")
+             or k.endswith("_reset_at")],
+            [])
+        self.assertNotIn("limits", usage)
+
+    def test_dollar_balance_when_hypercredit_display_is_off(self):
+        usage, _ = self.fetch({"balance_usd": 12.5})
+
+        self.assertEqual(usage["balance_usd"], 12.5)
+        self.assertEqual(usage["balance_display"], "$12.50")
+        # No HC figure exists for such a team, so none may be reported.
+        self.assertNotIn("balance_hc", usage)
+
+    def test_balance_is_passed_through_unclamped(self):
+        # An overdrawn team is a real state; nothing here reads it as a percent.
+        usage, _ = self.fetch({"balance": -4})
+
+        self.assertEqual(usage["balance_hc"], -4.0)
+        self.assertEqual(usage["balance_display"], "-4 HC")
+
+    def test_fails_closed_on_anything_unexpected(self):
+        cases = [
+            {},                                    # no figure at all
+            {"balance": "100"},                    # quoted: contract change
+            {"balance": True},                     # bool is an int in Python
+            {"balance": None},
+            {"error": {"message": "invalid api key",
+                       "type": "authentication_error", "code": None}},
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                usage, _ = self.fetch(payload)
+                self.assertIsNone(usage)
+
+        with mock.patch.object(hyper_agent.urllib.request, "urlopen",
+                               side_effect=urllib.error.URLError("offline")):
+            self.assertIsNone(hyper_agent.get_usage("sk-hyper-test",
+                                                    credits_api=self.CREDITS_URL))
+        with mock.patch.object(hyper_agent.urllib.request, "urlopen",
+                               side_effect=ValueError("bad body")):
+            self.assertIsNone(hyper_agent.get_usage("sk-hyper-test",
+                                                    credits_api=self.CREDITS_URL,
+                                                    log=None))
+        # No key, no request.
+        self.assertIsNone(hyper_agent.get_usage("", credits_api=self.CREDITS_URL))
+
+    def test_logs_neither_the_key_nor_the_error_body(self):
+        lines = []
+        key = "sk-hyper-secret-value"
+        self.fetch({"balance": 42}, key=key, log=lines.append)
+
+        error = urllib.error.HTTPError(
+            self.CREDITS_URL, 401, "Unauthorized", {},
+            io.BytesIO(b'{"error":{"message":"invalid api key for team acme"}}'))
+        try:
+            with mock.patch.object(hyper_agent.urllib.request, "urlopen",
+                                   side_effect=error):
+                hyper_agent.get_usage(key, credits_api=self.CREDITS_URL,
+                                      log=lines.append)
+        finally:
+            error.close()
+
+        joined = "\n".join(lines)
+        self.assertIn("42 HC", joined)
+        self.assertNotIn(key, joined)
+        self.assertNotIn("acme", joined)
+        self.assertIn("401", joined)
+
+    def test_balance_only_entry_reaches_the_status_snapshot_without_a_bar(self):
+        """The balance has to survive into per_agent_usage — that payload is the
+        only place a client could ever show it — while contributing no limit."""
+        usage, _ = self.fetch({"balance": 74})
+        state = CodelightState(
+            default_agent_id="claude",
+            agent_registry=codelight.AGENT_REGISTRY,
+            idle_window=600,
+            idle_window_waiting=30,
+        )
+        state.update_usage(usages={"hyper": usage})
+
+        entry = state.status_snapshot()["per_agent_usage"]["hyper"]
+        self.assertEqual(entry["agent_display"], "Charm Hyper")
+        self.assertEqual(entry["balance_hc"], 74.0)
+        self.assertEqual(entry["balance_display"], "74 HC")
+        self.assertNotIn("limits", entry)
+        # Normalized for clients: the vendor's own text plus the numeric form.
+        # No pct anywhere, so no client can draw a bar from it.
+        self.assertEqual(entry["balance"], {"text": "74 HC", "hc": 74.0})
+
+    def test_balance_normalization_never_invents_a_number(self):
+        state = CodelightState(
+            default_agent_id="claude",
+            agent_registry=codelight.AGENT_REGISTRY,
+            idle_window=600,
+            idle_window_waiting=30,
+        )
+        # A dollar-reporting team: no HC figure exists, so none is reported.
+        self.assertEqual(
+            state._usage_balance({"balance_display": "$12.50", "balance_usd": 12.5}),
+            {"text": "$12.50", "usd": 12.5},
+        )
+        # A text with no numeric companion is still a valid balance row.
+        self.assertEqual(state._usage_balance({"balance_display": "1.2M tokens"}),
+                         {"text": "1.2M tokens"})
+        # Booleans are ints in Python; a bool must not become a figure.
+        self.assertEqual(state._usage_balance({"balance_display": "x", "balance_hc": True}),
+                         {"text": "x"})
+        # Nothing to show is None, so the entry carries no balance key at all.
+        for usage in ({}, {"balance_display": ""}, {"balance_display": "   "},
+                      {"balance_display": None}, {"balance_hc": 5.0}):
+            self.assertIsNone(state._usage_balance(usage), usage)
+
+    def test_dashboard_text_renders_the_balance_instead_of_no_usage_data(self):
+        from codelight_core import presentation
+        payload = {
+            "status": "idle",
+            "per_agent_status": {"hyper": "idle"},
+            "per_agent_usage": {"hyper": {
+                "agent_display": "Charm Hyper",
+                "balance_hc": 74.0, "balance_display": "74 HC",
+                "balance": {"text": "74 HC", "hc": 74.0},
+            }},
+            "per_agent_usage_order": [],
+        }
+        lines = presentation.dashboard_lines(
+            payload,
+            agent_registry={"hyper": {"display": "Charm Hyper"}},
+            default_agent_id="hyper",
+            log_lines=[],
+            ws_count=0,
+            dbus_present=True,
+        )
+        joined = "\n".join(lines)
+        self.assertIn("74 HC", joined)
+        self.assertIn("Balance", joined)
+        self.assertNotIn("No usage data", joined)
+        self.assertNotIn("0%", joined)
+
+    def test_registry_exposes_hyper_as_a_usage_only_agent(self):
+        registry = codelight._new_agent_registry()
+        self.assertIn("hyper", registry.supported_agent_ids())
+        self.assertIn("hyper", registry.usage_fetchers())
+        # Usage only: no session detection, no hooks, no conversation. Hyper is
+        # a model host; Crush is the agent, and it is not codelight's to follow.
+        self.assertEqual(registry.executables_by_agent().get("hyper", ()), ())
+        meta = registry.client_metadata("vscode")["hyper"]
+        self.assertFalse(meta["conversation"])
+        self.assertFalse(meta["prompt_capable"])
+        self.assertFalse(meta["budget_settable"])
+
+        off = AgentRegistry(agents_config={"hyper": {"usage": False}})
+        self.assertNotIn("hyper", off.usage_fetchers())
+
+    def test_api_key_env_then_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "hyper-api-key")
+            with open(path, "w") as stream:
+                stream.write("sk-hyper-from-file\n")
+            # Set the environment explicitly rather than trusting the ambient
+            # one: these provider keys are often exported for interactive use,
+            # so an inherited value must never decide the test.
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("HYPER_API_KEY", None)
+                self.assertEqual(hyper_agent.api_key(path), "sk-hyper-from-file")
+                self.assertEqual(hyper_agent.api_key("/nonexistent/key"), "")
+                os.environ["HYPER_API_KEY"] = "sk-hyper-env"
+                self.assertEqual(hyper_agent.api_key(path), "sk-hyper-env")
+
+
+class ZaiIntegrationTests(unittest.TestCase):
+    """z.ai is usage-only, reading GET /api/monitor/usage/quota/limit. The
+    endpoint's `unit`/`number` pair is undocumented, so windows are ordered by
+    total allowance instead of decoded; these pin that mapping and the
+    fail-closed behavior."""
+
+    QUOTA_URL = "http://zai.invalid/api/monitor/usage/quota/limit"
+
+    def response(self, payload):
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps(payload).encode()
+        return FakeResp()
+
+    def fetch(self, payload, *, key="zai-test-key", log=None):
+        captured = {}
+
+        def fake_urlopen(req, timeout=0):
+            captured["headers"] = dict(req.headers)
+            captured["timeout"] = timeout
+            return self.response(payload)
+
+        with mock.patch.object(zai_agent.urllib.request, "urlopen",
+                               side_effect=fake_urlopen):
+            usage = zai_agent.get_usage(key, quota_api=self.QUOTA_URL, log=log)
+        return usage, captured
+
+    def limits_body(self, *, reverse=False, weekly_pct=72,
+                    reset_ms=1791836038984):
+        """The live shape: a 5-hour allowance of 2000 and a weekly one of
+        10000, each with z.ai's own percent-used."""
+        entries = [
+            {"type": "CREDIT_LIMIT", "unit": 3, "number": 5,
+             "usage": 2000, "currentValue": 0, "remaining": 2000,
+             "percentage": 0},
+            {"type": "CREDIT_LIMIT", "unit": 6, "number": 1,
+             "usage": 10000, "currentValue": 7210, "remaining": 2789,
+             "percentage": weekly_pct, "nextResetTime": reset_ms},
+        ]
+        if reverse:
+            entries.reverse()
+        return {"code": 200, "success": True,
+                "data": {"level": "lite", "limits": entries}}
+
+    def test_live_shape_parses_percentage_and_the_weekly_reset(self):
+        usage, captured = self.fetch(self.limits_body())
+
+        # `percentage` is already percent USED, so it becomes a used fraction
+        # without inversion; only the weekly window carries a reset.
+        self.assertEqual(usage["session_pct"], 0.0)
+        self.assertAlmostEqual(usage["weekly_pct"], 0.72, places=6)
+        self.assertEqual(usage["weekly_reset_at"], 1791836038984 // 1000)
+        self.assertIsInstance(usage["weekly_reset"], str)
+        self.assertNotIn("session_reset", usage)
+
+        self.assertEqual(captured["headers"]["Authorization"],
+                         "Bearer zai-test-key")
+        self.assertEqual(captured["headers"]["Accept"], "application/json")
+        self.assertEqual(captured["headers"]["User-agent"], "codelight")
+        self.assertEqual(captured["timeout"], 10)
+
+    def test_windows_are_ordered_by_allowance_not_array_order(self):
+        usage, _ = self.fetch(self.limits_body(reverse=True))
+
+        # The 2000-allowance entry is the shorter (session) window whichever
+        # way the array arrives: unit/number is deliberately not decoded.
+        self.assertEqual(usage["session_pct"], 0.0)
+        self.assertAlmostEqual(usage["weekly_pct"], 0.72, places=6)
+
+    def test_percentage_falls_back_to_currentvalue_over_usage(self):
+        usage, _ = self.fetch({"data": {"level": "lite", "limits": [
+            {"usage": 2000, "currentValue": 500},
+            {"usage": 10000, "currentValue": 2500},
+        ]}})
+
+        self.assertAlmostEqual(usage["session_pct"], 0.25, places=6)
+        self.assertAlmostEqual(usage["weekly_pct"], 0.25, places=6)
+        self.assertNotIn("weekly_reset", usage)
+
+    def test_percentage_is_clamped_to_0_1(self):
+        usage, _ = self.fetch({"data": {"limits": [
+            {"usage": 2000, "percentage": -5},
+            {"usage": 10000, "percentage": 150},
+        ]}})
+
+        self.assertEqual(usage["session_pct"], 0.0)
+        self.assertEqual(usage["weekly_pct"], 1.0)
+
+    def test_missing_weekly_window_leaves_one_bar(self):
+        body = self.limits_body()
+        body["data"]["limits"] = body["data"]["limits"][:1]
+        usage, _ = self.fetch(body)
+
+        self.assertEqual(usage["session_pct"], 0.0)
+        self.assertNotIn("weekly_pct", usage)
+
+    def test_the_raw_limits_are_logged_so_a_mis_mapping_is_visible(self):
+        lines = []
+        self.fetch(self.limits_body(), log=lines.append)
+
+        joined = "\n".join(lines)
+        self.assertIn("level=lite", joined)
+        self.assertIn("10000", joined)
+        # The credential is never logged, only the body it authorised.
+        self.assertNotIn("zai-test-key", joined)
+
+    def test_every_failure_hides_the_meter(self):
+        with mock.patch.object(zai_agent.urllib.request, "urlopen",
+                               side_effect=AssertionError("must not call")):
+            self.assertIsNone(zai_agent.get_usage(""))
+
+        error = urllib.error.HTTPError(
+            self.QUOTA_URL, 401, "Unauthorized", {}, None)
+        timeout = TimeoutError("timed out")
+        try:
+            for failure in (error, timeout):
+                with mock.patch.object(zai_agent.urllib.request, "urlopen",
+                                       side_effect=failure):
+                    self.assertIsNone(zai_agent.get_usage(
+                        "bad-key", quota_api=self.QUOTA_URL), failure)
+        finally:
+            error.close()
+
+        class Garbage:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b"<html>not json</html>"
+
+        with mock.patch.object(zai_agent.urllib.request, "urlopen",
+                               return_value=Garbage()):
+            self.assertIsNone(zai_agent.get_usage(
+                "k", quota_api=self.QUOTA_URL))
+
+        for payload in (None, {}, [], {"data": None}, {"data": {}},
+                        {"data": {"limits": []}},
+                        {"data": {"limits": [{"type": "CREDIT_LIMIT"}]}}):
+            with mock.patch.object(zai_agent.urllib.request, "urlopen",
+                                   return_value=self.response(payload)):
+                self.assertIsNone(zai_agent.get_usage(
+                    "k", quota_api=self.QUOTA_URL), payload)
+
+    def test_registry_exposes_zai_as_a_usage_only_agent(self):
+        registry = codelight._new_agent_registry()
+        self.assertIn("zai", registry.supported_agent_ids())
+        self.assertIn("zai", registry.usage_fetchers())
+        # Usage only: no session detection, no hooks, no conversation.
+        self.assertEqual(registry.executables_by_agent().get("zai", ()), ())
+        meta = registry.client_metadata("vscode")["zai"]
+        self.assertFalse(meta["conversation"])
+        self.assertFalse(meta["prompt_capable"])
+
+        off = AgentRegistry(agents_config={"zai": {"usage": False}})
+        self.assertNotIn("zai", off.usage_fetchers())
+
+    def test_api_key_prefers_env_then_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = os.path.join(tmp, "zai-key")
+            with open(key_file, "w") as stream:
+                stream.write("from-file\n")
+
+            with mock.patch.dict(os.environ, {"ZAI_API_KEY": "from-env"}):
+                self.assertEqual(zai_agent.api_key(key_file), "from-env")
+            with mock.patch.dict(os.environ, {"ZAI_API_KEY": ""}):
+                self.assertEqual(zai_agent.api_key(key_file), "from-file")
+                self.assertEqual(zai_agent.api_key(""), "")
+                self.assertEqual(
+                    zai_agent.api_key(os.path.join(tmp, "gone")), "")
 
 
 class HookConfigTests(unittest.TestCase):

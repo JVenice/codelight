@@ -122,6 +122,14 @@ PlasmaExtras.Representation {
                     // The key is omitted (not []) when an agent has no window.
                     // Capped at two, matching the GNOME client.
                     readonly property var limits: agentBlock.usage && Array.isArray(agentBlock.usage.limits) ? agentBlock.usage.limits.slice(0, 2) : []
+                    // A provider that reports a balance instead of a window
+                    // (Charm Hyper) gets a text row: a balance is not a
+                    // percentage, so there is no bar to draw and none is
+                    // invented. Absent for every windowed provider.
+                    readonly property string balanceText: {
+                        const b = agentBlock.usage && agentBlock.usage.balance;
+                        return b && b.text ? "Balance  " + String(b.text) : "";
+                    }
 
                     Layout.fillWidth: true
                     Layout.leftMargin: full.hMargin
@@ -200,6 +208,16 @@ PlasmaExtras.Representation {
                             pct: modelData && typeof modelData.pct === "number" ? modelData.pct : 0.0
                             reset: modelData && modelData.reset ? String(modelData.reset) : ""
                         }
+                    }
+
+                    // Balance-only meters (no window, no pct) land here instead
+                    // of in the bars above.
+                    PlasmaComponents3.Label {
+                        Layout.fillWidth: true
+                        visible: agentBlock.balanceText !== ""
+                        text: agentBlock.balanceText
+                        color: full.plasmoidItem.paletteDisabled
+                        elide: Text.ElideRight
                     }
                 }
             }

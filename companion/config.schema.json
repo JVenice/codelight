@@ -108,6 +108,62 @@
             }
           }
         },
+        "openrouter": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "api_key_file": {
+              "type": "string",
+              "description": "Path to a file containing an OpenRouter API key for the usage meter (or set OPENROUTER_API_KEY)."
+            },
+            "usage": {
+              "type": "boolean",
+              "description": "Show OpenRouter's monthly spend-cap meter (default true). Hides if the key has no monthly cap."
+            }
+          }
+        },
+        "zai": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "api_key_file": {
+              "type": "string",
+              "description": "Path to a file containing a z.ai API key for the usage meter (or set ZAI_API_KEY)."
+            },
+            "usage": {
+              "type": "boolean",
+              "description": "Show z.ai's 5-hour and weekly plan usage meters (default true)."
+            }
+          }
+        },
+        "cline": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "api_key_file": {
+              "type": "string",
+              "description": "Path to a file containing a Cline API key for the usage meter (or set CLINE_API_KEY)."
+            },
+            "usage": {
+              "type": "boolean",
+              "description": "Show ClinePass's 5-hour, weekly and monthly meters (default true). Hides when the account has no active ClinePass."
+            }
+          }
+        },
+        "hyper": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "api_key_file": {
+              "type": "string",
+              "description": "Path to a file containing a Charm Hyper API key for the usage meter (or set HYPER_API_KEY)."
+            },
+            "usage": {
+              "type": "boolean",
+              "description": "Show the Charm Hyper usage meter (default true). Balance only: Hyper's credits endpoint reports no window, so no bar is drawn."
+            }
+          }
+        },
         "opencode": {
           "type": "object",
           "additionalProperties": false,

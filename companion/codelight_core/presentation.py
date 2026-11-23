@@ -90,8 +90,17 @@ def dashboard_lines(
                 f"    {label:<8} {usage_bar(pct)} {pct:>4.0%}"
                 f"  {DIM}resets {reset}{RESET}"
             )
+        balance = usage.get("balance") if isinstance(usage, dict) else None
+        rendered_balance = False
+        if isinstance(balance, dict) and balance.get("text"):
+            rendered_balance = True
+            agent_lines.append(
+                f"    {'Balance':<8} {BOLD}{balance['text']}{RESET}"
+                f"  {DIM}no window — balance only{RESET}"
+            )
         if not rendered_limit:
-            agent_lines.append(f"    {DIM}No usage data{RESET}")
+            if not rendered_balance:
+                agent_lines.append(f"    {DIM}No usage data{RESET}")
         agent_lines.append("")
 
     return [

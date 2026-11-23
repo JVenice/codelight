@@ -79,6 +79,14 @@ function usageLimits(
     ];
 }
 
+// A balance-only meter (Charm Hyper) reports no window, so there is no pct to
+// show and none is invented: it becomes a text row instead of a bar.
+function balanceRow(value: any): string[] {
+    const text = value?.balance?.text;
+    if (typeof text !== 'string' || !text.trim()) { return []; }
+    return [`  Balance ${text.trim()}`];
+}
+
 function normalizedStatus(value: unknown): string {
     const status = String(value ?? 'idle').trim().toLowerCase();
     return status === 'inactive' ? 'idle' : status;
@@ -98,6 +106,7 @@ function applyStatus(p: any): void {
             ...usageLimits(value, !p?.per_agent_usage).map(limit =>
                 `  ${limit.label} ${Math.round(limit.pct * 100)}% ` +
                 `(resets ${limit.reset})`),
+            ...balanceRow(value),
         ];
     });
     statusItem.text = `${icon} ${agentName(p)} ${status.toUpperCase()}`;

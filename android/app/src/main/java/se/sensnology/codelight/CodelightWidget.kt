@@ -308,6 +308,13 @@ class CodelightWidget : GlanceAppWidget() {
                 Spacer(GlanceModifier.height(3.dp))
                 MeterRow(limit.label, limit.pct, limit.reset, textColor)
             }
+            // A balance-only meter (Charm Hyper) has no window, so there is no
+            // percentage to draw — one text row, no invented bar.
+            agent.balance?.let { text ->
+                Spacer(GlanceModifier.height(3.dp))
+                Text("Balance  $text",
+                    style = TextStyle(color = mutedColor, fontSize = 10.sp))
+            }
         }
     }
 

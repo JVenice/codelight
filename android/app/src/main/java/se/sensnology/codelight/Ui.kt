@@ -193,6 +193,11 @@ fun StatusScreen(onOpenConversation: (String) -> Unit = {}) {
                         trackColor = Color(0xFF444444),
                     )
                 }
+                // A balance-only meter (Charm Hyper) has no window, so there is
+                // no percentage to draw — one text row, no invented bar.
+                agent.balance?.let { text ->
+                    Text("Balance  $text", color = Palette.muted, fontSize = 12.sp)
+                }
                 if (agent.sessionResetSupported) {
                     val available = agent.rateLimitResetCreditsAvailableCount
                     HorizontalDivider(color = Color(0xFF333333), thickness = 1.dp)

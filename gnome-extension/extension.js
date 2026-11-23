@@ -210,6 +210,22 @@ function makeMeterItem(label) {
     return item;
 }
 
+// A balance-only meter (Charm Hyper) reports no window, so there is no pct and
+// none is invented: one text row instead of a bar.
+function makeBalanceItem() {
+    const item = new PopupMenu.PopupBaseMenuItem({ reactive: false });
+    item.set_style('padding: 2px 12px 3px;');
+    const lbl = new St.Label({
+        text: '',
+        style: 'color: #aaaaaa; font-size: 11px;',
+        y_align: Clutter.ActorAlign.CENTER,
+    });
+    item.add_child(lbl);
+    item._label = lbl;
+    item.visible = false;
+    return item;
+}
+
 function makeAgentHeader(name, separated = false) {
     const item = new PopupMenu.PopupBaseMenuItem({ reactive: false });
     item.set_style(separated ? 'padding: 12px 12px 3px;' : 'padding: 4px 12px 3px;');
@@ -401,10 +417,12 @@ export default class CodelightExtension extends Extension {
         const header = makeAgentHeader(agentDisplay(agent), separated);
         const weekly = makeMeterItem('Weekly');
         const session = makeMeterItem('Session');
-        this._usageItems[agent] = {header, weekly, session, meters: [weekly, session]};
+        const balance = makeBalanceItem();
+        this._usageItems[agent] = {header, weekly, session, balance, meters: [weekly, session]};
         this._usageSection.addMenuItem(header);
         this._usageSection.addMenuItem(weekly);
         this._usageSection.addMenuItem(session);
+        this._usageSection.addMenuItem(balance);
     }
 
     _refreshStatusItems() {
@@ -413,7 +431,7 @@ export default class CodelightExtension extends Extension {
         this._statusItems = [
             this._hdrItem,
             ...Object.values(this._usageItems)
-                .flatMap(items => [items.header, items.weekly, items.session]),
+                .flatMap(items => [items.header, items.weekly, items.session, items.balance]),
         ];
     }
 
@@ -866,6 +884,13 @@ export default class CodelightExtension extends Extension {
                     if (limit)
                         this._setMeter(meter, limit.pct, limit.reset, limit.label);
                 });
+                // Balance-only meters (Charm Hyper) have no window to bar up.
+                const balanceText = usage?.balance?.text;
+                const hasBalance =
+                    typeof balanceText === 'string' && balanceText.trim() !== '';
+                items.balance.visible = hasBalance;
+                if (hasBalance)
+                    items.balance._label.set_text(`Balance  ${balanceText.trim()}`);
             }
         }
     }
